@@ -346,7 +346,7 @@ Without a Voyage key, Marshal stops with an error instead of falling back to wea
 | Phone extractions | Cellebrite `.ufdr` (chats; see [Forensics](#forensic-viewers-beta)) |
 | Cell-site records | Carrier CSLI / CDR / tower-dump spreadsheets and AT&T text returns (see [Forensics](#forensic-viewers-beta)) |
 
-Override the list with `MARSHAL_INGEST_EXTENSIONS`. If Docling or ffmpeg can't open a file, convert it with the tool that produced it and re-run ingest. PST/OST mail stores aren't ingested yet; see [docs/EXTENSIONS.md](docs/EXTENSIONS.md).
+Override the list with `MARSHAL_INGEST_EXTENSIONS`. If Docling or ffmpeg can't open a file, convert it with the tool that produced it and re-run ingest. PST/OST mail stores aren't ingested yet.
 
 ---
 

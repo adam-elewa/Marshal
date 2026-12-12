@@ -114,7 +114,7 @@ class Settings(BaseSettings):
     ocr_escalate_max_pages: int = 25
     ocr_escalate_min_score: float = 0.72  # escalate when quality.score below this AND reasons
     # When Docling marks specific bad pages, only those are sent (else whole doc up to max_pages)
-    # --- Page-level PDF extraction (docs/INGEST_PAGES_DESIGN.md) ---
+    # --- Page-level PDF extraction ---
     # Every PDF page: its own text layer when real, Tesseract when scanned.
     # Short, mostly born-digital PDFs (<= this many pages) also get Docling's layout
     # pass for tables/headings (0 = never use Docling for PDFs).

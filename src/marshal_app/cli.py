@@ -231,7 +231,7 @@ def reprocess_cmd(
     redo: bool = typer.Option(False, help="tesseract: re-extract pages already stored"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Show pages and cost; change nothing"),
 ) -> None:
-    """Redo extraction for stored PDF pages (see docs/INGEST_PAGES_DESIGN.md)."""
+    """Redo extraction for stored PDF pages."""
     from . import pdf_pages
     from .reprocess import (
         extract_file_pages,
@@ -311,7 +311,7 @@ def eval_ocr_cmd(
     seed: int = typer.Option(7, help="Random seed when generating"),
     out: Optional[Path] = typer.Option(None, help="Write the full report as JSON here"),
 ) -> None:
-    """Measure triage and OCR accuracy per page class (see docs/INGEST_PAGES_DESIGN.md §8)."""
+    """Measure triage and OCR accuracy per page class."""
     import json
     import tempfile
 

@@ -1,7 +1,7 @@
 """Work on stored pages: rebuild chunks, extract missing pages, budgeted AI OCR.
 
 Shared by ingest (case-wide escalation after files are extracted) and the
-`marshal reprocess` command. See docs/INGEST_PAGES_DESIGN.md §5-7.
+`marshal reprocess` command.
 """
 
 from __future__ import annotations

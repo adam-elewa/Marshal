@@ -1,4 +1,4 @@
-"""OCR evaluation: generated corpus + accuracy report (docs/INGEST_PAGES_DESIGN.md §8).
+"""OCR evaluation: generated corpus + accuracy report.
 
 The corpus is synthetic (made-up text rendered into PDFs) so it can be shared and
 committed; no case material. Each page class stresses one routing decision:

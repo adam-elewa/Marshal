@@ -1,4 +1,4 @@
-"""Page-level PDF extraction (see docs/INGEST_PAGES_DESIGN.md).
+"""Page-level PDF extraction.
 
 Every PDF page is triaged with cheap signals (its own text layer, whether it
 carries a page-sized raster image) and routed to the cheapest extractor that does

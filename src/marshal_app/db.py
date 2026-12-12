@@ -192,7 +192,7 @@ class Database:
               ON production_manifest(case_id, ingest_status);
             -- Per-page extraction results for paged documents (PDFs). Also the
             -- checkpoint: a file whose rows cover every page for its sha256 is
-            -- not extracted again. See docs/INGEST_PAGES_DESIGN.md.
+            -- not extracted again.
             CREATE TABLE IF NOT EXISTS pages (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
               file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
@@ -444,7 +444,7 @@ class Database:
             (case_id, rel_path),
         ).fetchone()
 
-    # --- pages (per-page extraction results; see docs/INGEST_PAGES_DESIGN.md) ---
+    # --- pages (per-page extraction results) ---
 
     def upsert_pages(self, file_id: int, case_id: int, file_sha256: str, pages: Iterable[dict[str, Any]]) -> int:
         """Insert or replace page rows. Each page dict: page_no, text, kind, extractor,
