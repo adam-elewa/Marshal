@@ -28,19 +28,6 @@ def _parse_meta(raw: Any) -> dict[str, Any]:
     return {}
 
 
-def _is_visual_chunk(ch: dict[str, Any]) -> bool:
-    meta = ch.get("meta") if isinstance(ch.get("meta"), dict) else {}
-    if meta.get("source") == "visual" or meta.get("kind") in ("video_frame", "image"):
-        return True
-    heading = str(ch.get("heading") or "")
-    if heading.startswith("Visual @"):
-        return True
-    for seg in ch.get("segments") or []:
-        if isinstance(seg, dict) and (seg.get("kind") or "").lower() == "visual":
-            return True
-    return False
-
-
 def _load_existing_chunks(db: Database, case_id: int, rel_path: str) -> list[dict[str, Any]]:
     detail = db.get_file_detail(case_id, rel_path)
     if not detail:

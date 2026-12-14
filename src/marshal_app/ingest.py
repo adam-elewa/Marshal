@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import json
 import mimetypes
 import os
 import shutil
@@ -9,6 +10,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -806,6 +808,280 @@ def _maybe_ai_escalate(
     return chunks, meta
 
 
+_AI_OCR_SUFFIXES = {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
+
+
+@dataclass
+class _FileJob:
+    """One file's ingest: where it is, what it is, and where its results go."""
+
+    path: Path  # what extractors read (a typed link for a file with no extension)
+    orig: Path  # the file in the case folder
+    rel: str
+    stat: os.stat_result
+    sha: str
+    bates: str | None
+    mime: str | None
+    case_id: int
+    db: Database
+    db_lock: threading.Lock
+    settings: Settings
+    log: Callable[[str], None]
+    delta: dict[str, int]
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def suffix(self) -> str:
+        return self.path.suffix.lower()
+
+
+# Each extractor returns (chunks, docling confidence, settled). settled means the
+# text is final: the per-file quality check and AI escalation are skipped.
+Extracted = tuple[list[dict[str, Any]], dict[str, Any], bool]
+
+
+def _extract_raw_text(job: _FileJob) -> Extracted:
+    job.meta["source"] = "raw_text"
+    return _chunk_plain_text(job.path.read_text(encoding="utf-8", errors="replace"), job.bates), {}, False
+
+
+def _extract_silent_media(job: _FileJob) -> Extracted:
+    # e.g. a DVD menu VOB: nothing to transcribe; the visual pass still runs.
+    job.log(f"[dim]no audio stream[/dim] {job.rel}")
+    job.meta.update({"source": "no_audio_stream", "no_audio_stream": True})
+    return [], {}, True
+
+
+def _extract_pdf(job: _FileJob) -> Extracted:
+    """Page-level PDF extraction. AI OCR comes later: a case-wide, budgeted pass."""
+    with job.db_lock:
+        file_id = job.db.upsert_file(
+            job.case_id, job.rel, job.orig.name, job.bates, job.mime,
+            job.stat.st_size, job.stat.st_mtime, job.sha, status="pending",
+        )
+    chunks, page_meta = extract_pdf_pages(
+        job.path, db=job.db, db_lock=job.db_lock, case_id=job.case_id, file_id=file_id,
+        sha=job.sha, bates=job.bates, settings=job.settings, log=job.log,
+    )
+    job.meta.update(page_meta)
+    job.delta["paged_file_id"] = file_id
+    return chunks, {}, True
+
+
+def _extract_media(job: _FileJob) -> Extracted:
+    """Audio/video: the AI transcription model when configured, else local Whisper."""
+    if use_ai_asr(job.settings):
+        try:
+            chunks = ai_transcribe_file(job.path, job.settings, bates=job.bates, log=job.log)
+        except Exception as e:
+            job.log(f"[yellow]openai transcription failed → local[/yellow] {job.rel}: {e}")
+            job.meta["asr_error"] = str(e)[:500]
+        else:
+            hq = bool(getattr(job.settings, "asr_hq", False))
+            job.meta.update({
+                "source": "hq:gpt-4o-transcribe" if hq else job.settings.asr_model,
+                "modality": "audio_video",
+                "asr_hq": hq,
+            })
+            return chunks, {}, True
+    chunks, confidence = _docling_media(job.path, job.rel, job.meta, job.delta, job.log)
+    return chunks, confidence, False
+
+
+def _extract_document(job: _FileJob) -> Extracted:
+    chunks, confidence = docling_extract(job.path, job.log)
+    return chunks, confidence, False
+
+
+def _pick_extractor(job: _FileJob) -> Callable[[_FileJob], Extracted]:
+    if job.suffix in _RAW_TEXT_ONLY_SUFFIXES:
+        return _extract_raw_text
+    if is_media_path(job.path):
+        return _extract_media if has_audio_stream(job.path) else _extract_silent_media
+    if job.suffix == ".pdf" and pdf_pages.available():
+        return _extract_pdf
+    return _extract_document
+
+
+def _extract_after_failure(job: _FileJob, err: Exception) -> list[dict[str, Any]]:
+    """The extractor failed: read plain text as is, or re-read with the AI models."""
+    s, meta = job.settings, job.meta
+    if job.suffix in _PLAIN_TEXT_SUFFIXES:
+        meta.update({"source": "raw_text_fallback", "docling_error": str(err)[:500]})
+        return _chunk_plain_text(job.path.read_text(encoding="utf-8", errors="replace"), job.bates)
+    if is_media_path(job.path) and not meta.get("asr_error") and resolve_asr_client(s):
+        job.log(f"[yellow]docling failed → asr escalate[/yellow] {job.rel}: {err}")
+        chunks = ai_transcribe_file(job.path, s, bates=job.bates, log=job.log)
+        meta.update({"source": s.asr_model, "escalated": True, "escalate_kind": "asr",
+                     "docling_error": str(err)[:500]})
+        job.delta["escalated"] = 1
+        return chunks
+    if s.ocr_escalate and job.suffix in _AI_OCR_SUFFIXES:
+        job.log(f"[yellow]docling failed → ai-ocr[/yellow] {job.rel}: {err}")
+        chunks = ai_ocr_file(job.path, s, bad_pages=[], whole_doc=True, bates=job.bates, log=job.log)
+        meta.clear()
+        meta.update({"source": "ai_ocr", "escalated": True, "docling_error": str(err)[:500]})
+        job.delta["escalated"] = 1
+        return chunks
+    raise err
+
+
+def _extract(job: _FileJob) -> list[dict[str, Any]]:
+    """Text chunks for one file: its extractor, a fallback on failure, then the
+    quality check (and AI escalation) for text that is not already final."""
+    try:
+        chunks, confidence, settled = _pick_extractor(job)(job)
+    except Exception as e:
+        return _extract_after_failure(job, e)
+    if settled:
+        return chunks
+    chunks, qmeta = _maybe_ai_escalate(
+        job.path, chunks, confidence, settings=job.settings, file_size=job.stat.st_size,
+        bates=job.bates, log=job.log,
+    )
+    job.meta.update(qmeta)
+    if qmeta.get("escalated"):
+        job.delta["escalated"] = 1
+    if qmeta.get("escalate_skipped") == "no_api_key":
+        job.delta["escalate_skipped_no_key"] = 1
+    return chunks
+
+
+def _file_entities(job: _FileJob, chunks: list[dict[str, Any]]) -> None:
+    """File-level entities and tags from the AI model, into job.meta."""
+    s, meta = job.settings, job.meta
+    if not s.entity_extract or job.suffix in _RAW_TEXT_ONLY_SUFFIXES or not resolve_entity_client(s):
+        return
+    ent_chunks = chunks
+    if job.suffix in _SPREADSHEET_SUFFIXES:
+        # Row data (tower dumps, call logs) is thousands of near-identical rows;
+        # mapping all of it costs one LLM call per segment for little gain. The
+        # header + first rows carry the sheet's entities.
+        ent_chunks, total = [], 0
+        for c in chunks:
+            if total >= _SPREADSHEET_ENTITY_CHARS:
+                break
+            ent_chunks.append(c)
+            total += len(c.get("text") or "")
+    ent = extract_entities_for_chunks(ent_chunks, s, log=job.log)
+    if len(ent_chunks) < len(chunks):
+        ent["truncated"] = True
+    if ent.get("entities") or ent.get("tags"):
+        meta["entities"] = ent.get("entities") or []
+        meta["tags"] = ent.get("tags") or []
+        meta["entity_segments"] = ent.get("segments")
+        meta["entity_chars"] = ent.get("chars")
+        if ent.get("truncated"):
+            meta["entity_truncated"] = True
+        job.delta["entities"] = 1
+    elif ent.get("error"):
+        meta["entity_error"] = ent["error"]
+    elif ent.get("skipped"):
+        meta["entity_skipped"] = ent["skipped"]
+
+
+def _enrich(job: _FileJob, chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Visual descriptions, Bates on every chunk, media kind, entities and tags."""
+    meta = job.meta
+    if job.settings.visual_analyze:
+        v_chunks, v_meta = visual_analyze_file(
+            job.path, job.settings, existing_chunks=chunks, bates=job.bates, log=job.log
+        )
+        meta.update({k: v for k, v in v_meta.items() if k.startswith("visual")})
+        if v_chunks:
+            chunks = list(chunks) + v_chunks
+            job.delta["visualized"] = 1
+    for ch in chunks:
+        if not ch.get("bates"):
+            ch["bates"] = job.bates
+    media = describe_media(job.path, job.rel)
+    if media:
+        meta["media"] = media
+        if media["kind"] in ("bodycam", "dashcam"):
+            job.log(f"[cyan]media[/cyan] {job.rel}: {media['kind']} ({', '.join(media['signals'])})")
+    _file_entities(job, chunks)
+    if media and media["kind"] in ("bodycam", "dashcam"):
+        tags = list(meta.get("tags") or [])
+        if media["kind"] not in tags:
+            meta["tags"] = [media["kind"], *tags]
+    return chunks
+
+
+def _manifest_fields(meta: dict[str, Any]) -> dict[str, Any]:
+    q = meta.get("quality_score")
+    reasons = meta.get("quality_reasons")
+    source = meta.get("source")
+    return {
+        "quality_score": float(q) if isinstance(q, (int, float)) else None,
+        "quality_reasons": reasons if isinstance(reasons, list) else None,
+        "escalated": bool(meta.get("escalated")),
+        "source": source if isinstance(source, str) else None,
+        "entities": meta.get("entities"),
+        "tags": meta.get("tags"),
+    }
+
+
+def _store(
+    job: _FileJob, chunks: list[dict[str, Any]], existing: Any, embedder: Embedder, embed_lock: threading.Lock
+) -> int:
+    """Embed (reusing vectors for unchanged text) and write the file and its chunks."""
+    texts = [c["text"] for c in chunks]
+    known: dict[str, list[float]] = {}
+    if existing is not None and texts:
+        with job.db_lock:
+            known = job.db.chunk_vectors_by_text(int(existing["id"]), embedder.model_id)
+    missing = [t for t in dict.fromkeys(texts) if t not in known]
+    if missing:
+        with embed_lock:
+            known.update(zip(missing, embedder.embed_documents(missing)))
+    emb_pairs = [(known[t], embedder.model_id) for t in texts]
+    with job.db_lock:
+        file_id = job.db.upsert_file(
+            job.case_id, job.rel, job.orig.name, job.bates, job.mime,
+            job.stat.st_size, job.stat.st_mtime, job.sha, status="ready", meta=job.meta,
+        )
+        n = job.db.replace_chunks(file_id, job.case_id, job.rel, chunks, emb_pairs)
+        job.db.update_manifest_ingest(
+            job.case_id, job.rel, ingest_status="ready", chunk_count=n, file_id=file_id,
+            **_manifest_fields(job.meta),
+        )
+    return n
+
+
+def _keep_unchanged(db: Database, db_lock: threading.Lock, case_id: int, rel: str, existing: Any) -> None:
+    """Same content already ingested: refresh its manifest row from what is stored."""
+    meta = existing["meta"] if "meta" in existing.keys() else None
+    if isinstance(meta, str):
+        try:
+            meta = json.loads(meta)
+        except Exception:
+            meta = {}
+    meta = meta if isinstance(meta, dict) else {}
+    with db_lock:
+        # Keep the real chunk count; the updater's default (0) made every
+        # unchanged file look empty after a re-run.
+        n = db.conn.execute("SELECT COUNT(*) FROM chunks WHERE file_id=?", (int(existing["id"]),)).fetchone()[0]
+        db.update_manifest_ingest(
+            case_id, rel, ingest_status="ready", chunk_count=int(n), file_id=int(existing["id"]),
+            **_manifest_fields(meta),
+        )
+
+
+def _record_error(
+    db: Database, db_lock: threading.Lock, settings: Settings, case_id: int, rel: str, path: Path, orig: Path,
+    err: Exception,
+) -> None:
+    with db_lock:
+        db.upsert_file(
+            case_id, rel, orig.name, extract_bates(rel, settings.bates_pattern),
+            mimetypes.guess_type(path.name)[0],
+            orig.stat().st_size if orig.exists() else 0,
+            orig.stat().st_mtime if orig.exists() else None,
+            None, status="error", error=str(err)[:2000],
+        )
+        db.update_manifest_ingest(case_id, rel, ingest_status="error", error=str(err)[:2000])
+
+
 def _ingest_one_file(
     path: Path,
     *,
@@ -824,17 +1100,10 @@ def _ingest_one_file(
     ``known_hashes`` (rel -> (size, mtime, sha256)) comes from the manifest this run
     just refreshed: a file with the same size and modified time keeps that hash
     instead of being read again in full (whole bodycam videos, on every re-run)."""
-    delta = {
-        "files": 0,
-        "chunks": 0,
-        "errors": 0,
-        "skipped": 0,
-        "escalated": 0,
-        "escalate_skipped_no_key": 0,
-        "media_bridged": 0,
-        "visualized": 0,
-        "entities": 0,
-    }
+    delta = dict.fromkeys(
+        ("files", "chunks", "errors", "skipped", "escalated", "escalate_skipped_no_key",
+         "media_bridged", "visualized", "entities"), 0,
+    )
     rel = str(path.relative_to(root)).replace("\\", "/")
     orig = path
     typed_dir: str | None = None
@@ -847,49 +1116,11 @@ def _ingest_one_file(
             sha = file_sha256(path)
         with db_lock:
             existing = db.get_file(case_id, rel)
-        if (
-            existing
-            and existing["sha256"] == sha
-            and existing["status"] == "ready"
-        ):
-            meta_existing = existing["meta"] if "meta" in existing.keys() else None
-            if isinstance(meta_existing, str):
-                try:
-                    import json as _json
-
-                    meta_existing = _json.loads(meta_existing)
-                except Exception:
-                    meta_existing = {}
-            meta_existing = meta_existing if isinstance(meta_existing, dict) else {}
-            with db_lock:
-                # Keep the real chunk count; the updater's default (0) made every
-                # unchanged file look empty after a re-run.
-                n_existing = db.conn.execute(
-                    "SELECT COUNT(*) FROM chunks WHERE file_id=?", (int(existing["id"]),)
-                ).fetchone()[0]
-                db.update_manifest_ingest(
-                    case_id,
-                    rel,
-                    ingest_status="ready",
-                    chunk_count=int(n_existing),
-                    quality_score=meta_existing.get("quality_score")
-                    if isinstance(meta_existing.get("quality_score"), (int, float))
-                    else None,
-                    quality_reasons=meta_existing.get("quality_reasons")
-                    if isinstance(meta_existing.get("quality_reasons"), list)
-                    else None,
-                    file_id=int(existing["id"]),
-                    escalated=bool(meta_existing.get("escalated")),
-                    source=meta_existing.get("source")
-                    if isinstance(meta_existing.get("source"), str)
-                    else None,
-                    entities=meta_existing.get("entities"),
-                    tags=meta_existing.get("tags"),
-                )
+        if existing and existing["sha256"] == sha and existing["status"] == "ready":
+            _keep_unchanged(db, db_lock, case_id, rel, existing)
             delta["skipped"] = 1
             return delta
 
-        bates = extract_bates(rel, settings.bates_pattern)
         if path.suffix.lower() not in settings.allowed_extensions and needs_sniff(path):
             # No usable extension: read it through a link named with the sniffed type;
             # the index keeps the original name and path.
@@ -898,272 +1129,21 @@ def _ingest_one_file(
                 typed_dir = tempfile.mkdtemp(prefix="marshal-typed-")
                 path = Path(typed_dir) / f"{orig.name}{sniffed}"
                 path.symlink_to(orig.resolve())
-        mime = mimetypes.guess_type(path.name)[0]
         log(f"[cyan]ingest[/cyan] {rel}" + (f" (no extension; read as {path.suffix})" if typed_dir else ""))
-
-        meta: dict[str, Any] = {}
-        ai_asr_done = False
-        paged = False
-        try:
-            if path.suffix.lower() in _RAW_TEXT_ONLY_SUFFIXES:
-                chunks = _chunk_plain_text(
-                    path.read_text(encoding="utf-8", errors="replace"),
-                    bates,
-                )
-                confidence = {}
-                meta["source"] = "raw_text"
-            elif is_media_path(path) and not has_audio_stream(path):
-                # e.g. a DVD menu VOB: nothing to transcribe; the visual pass still runs.
-                log(f"[dim]no audio stream[/dim] {rel}")
-                chunks, confidence = [], {}
-                meta.update({"source": "no_audio_stream", "no_audio_stream": True})
-                ai_asr_done = True  # nothing for ASR escalation to redo
-            elif path.suffix.lower() == ".pdf" and pdf_pages.available():
-                with db_lock:
-                    file_id_early = db.upsert_file(
-                        case_id, rel, orig.name, bates, mime, st.st_size, st.st_mtime, sha, status="pending"
-                    )
-                chunks, page_meta = extract_pdf_pages(
-                    path, db=db, db_lock=db_lock, case_id=case_id, file_id=file_id_early, sha=sha,
-                    bates=bates, settings=settings, log=log,
-                )
-                confidence = {}
-                meta.update(page_meta)
-                paged = True
-                delta["paged_file_id"] = file_id_early
-            elif is_media_path(path) and use_ai_asr(settings):
-                try:
-                    chunks = ai_transcribe_file(path, settings, bates=bates, log=log)
-                    confidence = {}
-                    meta.update(
-                        {
-                            "source": (
-                                "hq:gpt-4o-transcribe"
-                                if getattr(settings, "asr_hq", False)
-                                else settings.asr_model
-                            ),
-                            "modality": "audio_video",
-                            "asr_hq": bool(getattr(settings, "asr_hq", False)),
-                        }
-                    )
-                    ai_asr_done = True
-                except Exception as asr_err:
-                    log(f"[yellow]openai transcription failed → local[/yellow] {rel}: {asr_err}")
-                    meta["asr_error"] = str(asr_err)[:500]
-                    chunks, confidence = _docling_media(path, rel, meta, delta, log)
-            elif is_media_path(path):
-                chunks, confidence = _docling_media(path, rel, meta, delta, log)
-            else:
-                chunks, confidence = docling_extract(path, log)
-        except Exception as e:
-            if path.suffix.lower() in _PLAIN_TEXT_SUFFIXES:
-                chunks = _chunk_plain_text(
-                    path.read_text(encoding="utf-8", errors="replace"),
-                    bates,
-                )
-                confidence = {}
-                meta["source"] = "raw_text_fallback"
-                meta["docling_error"] = str(e)[:500]
-            else:
-                if (
-                    is_media_path(path)
-                    and not meta.get("asr_error")
-                    and resolve_asr_client(settings)
-                ):
-                    log(f"[yellow]docling failed → asr escalate[/yellow] {rel}: {e}")
-                    chunks = ai_transcribe_file(
-                        path,
-                        settings,
-                        bates=bates,
-                        log=log,
-                    )
-                    confidence = {}
-                    meta = {
-                        **meta,
-                        "source": settings.asr_model,
-                        "escalated": True,
-                        "escalate_kind": "asr",
-                        "docling_error": str(e)[:500],
-                    }
-                    delta["escalated"] = 1
-                elif settings.ocr_escalate and path.suffix.lower() in {
-                    ".pdf",
-                    ".png",
-                    ".jpg",
-                    ".jpeg",
-                    ".tif",
-                    ".tiff",
-                    ".bmp",
-                    ".webp",
-                }:
-                    log(f"[yellow]docling failed → ai-ocr[/yellow] {rel}: {e}")
-                    chunks = ai_ocr_file(
-                        path,
-                        settings,
-                        bad_pages=[],
-                        whole_doc=True,
-                        bates=bates,
-                        log=log,
-                    )
-                    confidence = {}
-                    meta = {
-                        "source": "ai_ocr",
-                        "escalated": True,
-                        "docling_error": str(e)[:500],
-                    }
-                    delta["escalated"] = 1
-                else:
-                    raise e
-        else:
-            # Paged PDFs: AI OCR is a case-wide, budgeted pass after all files (ingest_case).
-            if not ai_asr_done and not paged:
-                chunks, qmeta = _maybe_ai_escalate(
-                    path,
-                    chunks,
-                    confidence,
-                    settings=settings,
-                    file_size=st.st_size,
-                    bates=bates,
-                    log=log,
-                )
-                meta.update(qmeta)
-                if qmeta.get("escalated"):
-                    delta["escalated"] = 1
-                if qmeta.get("escalate_skipped") == "no_api_key":
-                    delta["escalate_skipped_no_key"] = 1
-
-        if settings.visual_analyze:
-            v_chunks, v_meta = visual_analyze_file(
-                path,
-                settings,
-                existing_chunks=chunks,
-                bates=bates,
-                log=log,
-            )
-            meta.update({k: v for k, v in v_meta.items() if k.startswith("visual")})
-            if v_chunks:
-                chunks = list(chunks) + v_chunks
-                delta["visualized"] = 1
-
-        for ch in chunks:
-            if not ch.get("bates"):
-                ch["bates"] = bates
-
-        media = describe_media(path, rel)
-        if media:
-            meta["media"] = media
-            if media["kind"] in ("bodycam", "dashcam"):
-                log(
-                    f"[cyan]media[/cyan] {rel}: {media['kind']}"
-                    f" ({', '.join(media['signals'])})"
-                )
-
-        # Simple file-level entities/tags (grow with use case later)
-        if (
-            settings.entity_extract
-            and path.suffix.lower() not in _RAW_TEXT_ONLY_SUFFIXES
-            and resolve_entity_client(settings)
-        ):
-            ent_chunks = chunks
-            if path.suffix.lower() in _SPREADSHEET_SUFFIXES:
-                # Row data (tower dumps, call logs) is thousands of near-identical
-                # rows; mapping all of it costs one LLM call per segment for
-                # little gain. The header + first rows carry the sheet's entities.
-                ent_chunks, total = [], 0
-                for c in chunks:
-                    if total >= _SPREADSHEET_ENTITY_CHARS:
-                        break
-                    ent_chunks.append(c)
-                    total += len(c.get("text") or "")
-            ent = extract_entities_for_chunks(ent_chunks, settings, log=log)
-            if len(ent_chunks) < len(chunks):
-                ent["truncated"] = True
-            if ent.get("entities") or ent.get("tags"):
-                meta["entities"] = ent.get("entities") or []
-                meta["tags"] = ent.get("tags") or []
-                meta["entity_segments"] = ent.get("segments")
-                meta["entity_chars"] = ent.get("chars")
-                if ent.get("truncated"):
-                    meta["entity_truncated"] = True
-                delta["entities"] = 1
-            elif ent.get("error"):
-                meta["entity_error"] = ent["error"]
-            elif ent.get("skipped"):
-                meta["entity_skipped"] = ent["skipped"]
-        if media and media["kind"] in ("bodycam", "dashcam"):
-            tags = list(meta.get("tags") or [])
-            if media["kind"] not in tags:
-                meta["tags"] = [media["kind"], *tags]
-
-        texts = [c["text"] for c in chunks]
-        # Reuse stored vectors for chunk text that has not changed (reruns, reprocess).
-        known: dict[str, list[float]] = {}
-        if existing is not None and texts:
-            with db_lock:
-                known = db.chunk_vectors_by_text(int(existing["id"]), embedder.model_id)
-        missing = [t for t in dict.fromkeys(texts) if t not in known]
-        if missing:
-            with embed_lock:
-                known.update(zip(missing, embedder.embed_documents(missing)))
-        emb_pairs = [(known[t], embedder.model_id) for t in texts]
-
+        job = _FileJob(
+            path=path, orig=orig, rel=rel, stat=st, sha=sha,
+            bates=extract_bates(rel, settings.bates_pattern), mime=mimetypes.guess_type(path.name)[0],
+            case_id=case_id, db=db, db_lock=db_lock, settings=settings, log=log, delta=delta,
+        )
+        chunks = _enrich(job, _extract(job))
         if typed_dir:
-            meta["detected_type"] = path.suffix
-        with db_lock:
-            file_id = db.upsert_file(
-                case_id,
-                rel,
-                orig.name,
-                bates,
-                mime,
-                st.st_size,
-                st.st_mtime,
-                sha,
-                status="ready",
-                meta=meta,
-            )
-            n = db.replace_chunks(file_id, case_id, rel, chunks, emb_pairs)
-            qscore = meta.get("quality_score")
-            qscore_f = float(qscore) if isinstance(qscore, (int, float)) else None
-            db.update_manifest_ingest(
-                case_id,
-                rel,
-                ingest_status="ready",
-                quality_score=qscore_f,
-                quality_reasons=meta.get("quality_reasons")
-                if isinstance(meta.get("quality_reasons"), list)
-                else None,
-                chunk_count=n,
-                file_id=file_id,
-                escalated=bool(meta.get("escalated")),
-                source=meta.get("source") if isinstance(meta.get("source"), str) else None,
-                entities=meta.get("entities"),
-                tags=meta.get("tags"),
-            )
+            job.meta["detected_type"] = path.suffix
+        delta["chunks"] = _store(job, chunks, existing, embedder, embed_lock)
         delta["files"] = 1
-        delta["chunks"] = n
         return delta
     except Exception as e:
         delta["errors"] = 1
-        with db_lock:
-            db.upsert_file(
-                case_id,
-                rel,
-                orig.name,
-                extract_bates(rel, settings.bates_pattern),
-                mimetypes.guess_type(path.name)[0],
-                orig.stat().st_size if orig.exists() else 0,
-                orig.stat().st_mtime if orig.exists() else None,
-                None,
-                status="error",
-                error=str(e)[:2000],
-            )
-            db.update_manifest_ingest(
-                case_id,
-                rel,
-                ingest_status="error",
-                error=str(e)[:2000],
-            )
+        _record_error(db, db_lock, settings, case_id, rel, path, orig, e)
         log(f"[red]error[/red] {rel}: {e}")
         return delta
     finally:

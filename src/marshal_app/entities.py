@@ -543,19 +543,6 @@ def scrub_noise_entities(entities: list[Any] | None) -> list[Any]:
     return out[:_MAX_ENTITIES_PER_FILE]
 
 
-def scrub_file_annotations(meta: dict[str, Any] | None) -> dict[str, Any]:
-    """Tighten entities + tags on an existing file meta blob."""
-    m = dict(meta or {})
-    ents = scrub_noise_entities(m.get("entities") or [])
-    ents = merge_person_entities([e for e in ents if isinstance(e, dict)])
-    ents = [e for e in ents if not is_noise_entity(str(e.get("type") or ""), str(e.get("canonical") or ""))]
-    m["entities"] = ents[:_MAX_ENTITIES_PER_FILE]
-    m["tags"] = filter_tags(m.get("tags") or [])
-    return m
-
-
-# Back-compat alias
-scrub_timestamp_bates = scrub_noise_entities
 
 
 def _parse_json_blob(text: str) -> dict[str, Any]:
