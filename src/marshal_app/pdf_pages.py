@@ -157,8 +157,37 @@ def _window_scans(path: Path, start: int, end: int, min_pixels: int) -> set[int]
     return scans
 
 
-def classify(text: str, has_scan: bool, cfg: PageConfig) -> str:
-    n = letters(text)
+def _norm_line(line: str) -> str:
+    return " ".join(line.split()).lower()
+
+
+def boilerplate_lines(texts: list[str], min_share: float = 0.25, min_pages: int = 4) -> frozenset[str]:
+    """Lines repeated on many pages of one document: stamps, headers, footers.
+
+    They say nothing about whether a page has content of its own; a page whose
+    only text is a confidentiality stamp may carry its content as vector
+    drawings or an image, and needs OCR.
+    """
+    if len(texts) < min_pages:
+        return frozenset()
+    seen: dict[str, int] = {}
+    for t in texts:
+        for line in {_norm_line(x) for x in (t or "").splitlines()}:
+            if letters(line) >= 3:
+                seen[line] = seen.get(line, 0) + 1
+    need = max(min_pages, int(len(texts) * min_share))
+    return frozenset(line for line, n in seen.items() if n >= need)
+
+
+def content_letters(text: str, boilerplate: frozenset[str] = frozenset()) -> int:
+    """Letters on the page outside document-wide boilerplate lines."""
+    if not boilerplate:
+        return letters(text)
+    return sum(letters(x) for x in (text or "").splitlines() if _norm_line(x) not in boilerplate)
+
+
+def classify(text: str, has_scan: bool, cfg: PageConfig, boilerplate: frozenset[str] = frozenset()) -> str:
+    n = content_letters(text, boilerplate)
     if not has_scan:
         # No raster and no usable text layer: may be blank, or text drawn as vector
         # outlines. OCR decides (cheap on a blank page); "blank" is set after OCR.
@@ -175,15 +204,17 @@ def needs_ocr(kind: str) -> bool:
 def triage(path: Path, page_count: int, cfg: PageConfig | None = None) -> list[Triage]:
     """Text layer + scan detection for every page (fast: two poppler calls per 50 pages)."""
     cfg = cfg or PageConfig()
-    out: list[Triage] = []
+    texts: list[str] = []
+    scans: set[int] = set()
     for start in range(1, page_count + 1, WINDOW_PAGES):
         end = min(page_count, start + WINDOW_PAGES - 1)
-        texts = _window_text(path, start, end)
-        scans = _window_scans(path, start, end, cfg.scan_image_pixels)
-        for i, text in enumerate(texts):
-            p = start + i
-            out.append(Triage(p, text, p in scans, classify(text, p in scans, cfg)))
-    return out
+        texts += _window_text(path, start, end)
+        scans |= _window_scans(path, start, end, cfg.scan_image_pixels)
+    boiler = boilerplate_lines(texts)
+    return [
+        Triage(p, text, p in scans, classify(text, p in scans, cfg, boiler))
+        for p, text in enumerate(texts, start=1)
+    ]
 
 
 # --------------------------------------------------------------------------- OCR

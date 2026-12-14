@@ -229,6 +229,9 @@ def reprocess_cmd(
     grades: str = typer.Option("poor", help="ai: page grades to redo, comma list (poor,fair)"),
     budget: float = typer.Option(10.0, help="ai: spend cap in USD"),
     redo: bool = typer.Option(False, help="tesseract: re-extract pages already stored"),
+    retriage: bool = typer.Option(
+        False, help="tesseract: re-run page triage; re-extract only text-layer pages that now need OCR"
+    ),
     dry_run: bool = typer.Option(False, "--dry-run", help="Show pages and cost; change nothing"),
 ) -> None:
     """Redo extraction for stored PDF pages."""
@@ -236,6 +239,7 @@ def reprocess_cmd(
     from .reprocess import (
         extract_file_pages,
         pdf_page_count,
+        retriage_file_pages,
         plan_escalation,
         rebuild_file,
         run_escalation,
@@ -259,6 +263,19 @@ def reprocess_cmd(
     if engine == "tesseract":
         if not pdf_pages.available():
             raise typer.Exit("needs pdftotext, pdfimages, pdftoppm and tesseract")
+        if retriage:
+            if dry_run:
+                raise typer.Exit("--retriage has no dry run; it only redoes pages whose triage changed")
+            embedder = _embedder(settings)
+            total = 0
+            for r in rows:
+                pages = retriage_file_pages(db, settings, r, root / r["rel_path"], log=console.print)
+                if pages:
+                    total += len(pages)
+                    rebuild_file(db, embedder, db.conn.execute("SELECT * FROM files WHERE id=?", (r["id"],)).fetchone(),
+                                 log=console.print)
+            console.print(f"re-triaged {len(rows)} PDF(s): {total} page(s) re-extracted")
+            return
         todo = []
         for r in rows:
             n = pdf_page_count(root / r["rel_path"]) or 0

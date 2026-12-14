@@ -128,3 +128,19 @@ def test_routing_on_generated_corpus(tmp_path):
     assert by["searchable_scan"]["wer_mean"] < 0.02
     assert by["clean_scan"]["wer_mean"] < 0.10
     assert by["blank"]["grades"] == {"none": 2}
+
+
+def test_stamp_only_page_is_sent_to_ocr():
+    """A page whose only text layer is a document-wide stamp (content drawn as vector
+    outlines or an image) must be OCR'd, not trusted as a text page."""
+    stamp = ("CONFIDENTIAL\nPursuant to the Discovery Confidentiality Agreement in\n"
+             "Smith v. The Example Corporation of Springfield, et al., 1:20-cv-00001\n")
+    assert pdf_pages.letters(stamp) >= pdf_pages.PageConfig().thin_text_letters
+    texts = [stamp + f"Item {i}: the committee reviewed budget line {i} and approved plan {i}. " * 5 for i in range(9)]
+    texts.append(stamp)
+    boiler = pdf_pages.boilerplate_lines(texts)
+    cfg = pdf_pages.PageConfig()
+    assert pdf_pages.classify(texts[-1], False, cfg) == "text"           # stamp alone looked like text
+    assert pdf_pages.classify(texts[-1], False, cfg, boiler) == "scan"   # stamp ignored: OCR it
+    assert pdf_pages.classify(texts[0], False, cfg, boiler) == "text"    # real pages unaffected
+    assert pdf_pages.boilerplate_lines(texts[:3]) == frozenset()         # too few pages to tell

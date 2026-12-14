@@ -8,6 +8,7 @@ from marshal_app.db import Database
 from marshal_app.embed import Embedder
 from marshal_app.ocr_eval import wer
 from marshal_app.pdf_pages import PageConfig
+from marshal_app.pdf_pages import Triage as PDFTriage
 
 
 def _setup(tmp_path):
@@ -176,3 +177,31 @@ def test_better_new_text_beats_earlier_text():
             "score": 0.95, "grade": "excellent", "attempts": []}
     out = reprocess.apply_prior_text(good, "g4rbl3d t3xt ~~ || ;;", "prior:legacy", cfg)
     assert out["extractor"] == "tesseract" and out["attempts"][-1]["extractor"] == "prior:legacy"
+
+
+def test_retriage_redoes_only_changed_pages(tmp_path, monkeypatch):
+    settings, db, case, fid = _setup(tmp_path)
+    keep = {"page_no": 1, "kind": "text", "extractor": "text_layer", "text": "Real page text. " * 20,
+            "score": 0.95, "grade": "excellent", "attempts": []}
+    stamp = {"page_no": 2, "kind": "text", "extractor": "text_layer", "text": "CONFIDENTIAL stamp only",
+             "score": 0.95, "grade": "excellent", "attempts": []}
+    paid = {"page_no": 3, "kind": "text", "extractor": "ai:gpt-4o-mini", "text": "Paid AI text. " * 20,
+            "score": 0.9, "grade": "excellent", "attempts": []}
+    db.upsert_pages(fid, case.id, "sha1", [keep, stamp, paid])
+    tri = [PDFTriage(1, keep["text"], False, "text"), PDFTriage(2, stamp["text"], False, "scan"),
+           PDFTriage(3, "", False, "scan")]
+    monkeypatch.setattr(reprocess, "pdf_page_count", lambda p: 3)
+    monkeypatch.setattr(reprocess.pdf_pages, "triage", lambda *a, **k: tri)
+    seen = {}
+
+    def fake_extract(path, count, *, cfg, triaged, done, on_window, log=None):
+        seen["done"] = set(done)
+        on_window([{"page_no": 2, "kind": "scan", "extractor": "tesseract", "text": "Dispatch log entries. " * 10,
+                    "score": 0.9, "grade": "excellent", "attempts": []}])
+
+    monkeypatch.setattr(reprocess.pdf_pages, "extract_pages", fake_extract)
+    row = db.conn.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone()
+    assert reprocess.retriage_file_pages(db, settings, row, tmp_path / "a.pdf") == [2]
+    assert seen["done"] == {1, 3}
+    pages = {p["page_no"]: p for p in db.get_pages(fid, "sha1")}
+    assert pages[2]["extractor"] == "tesseract" and pages[3]["extractor"] == "ai:gpt-4o-mini"

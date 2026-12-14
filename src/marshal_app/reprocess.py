@@ -154,6 +154,38 @@ def extract_file_pages(
     return db.get_pages(file_id, sha)
 
 
+def retriage_file_pages(
+    db: Database, settings: Settings, file_row: Any, path: Path, *, log: LogFn | None = None
+) -> list[int]:
+    """Re-run page triage and re-extract only stored text-layer pages that should now
+    be OCR'd (e.g. after a triage rule change). Returns the page numbers redone.
+
+    Other pages, including paid AI text, are untouched. A redone page keeps its old
+    text if OCR finds less (page_from_ocr keeps the richer of the two).
+    """
+    file_id, case_id, sha = int(file_row["id"]), int(file_row["case_id"]), file_row["sha256"]
+    stored = {p["page_no"]: p for p in db.get_pages(file_id, sha)}
+    count = pdf_page_count(path)
+    if not stored or not count:
+        return []
+    cfg = pdf_pages.PageConfig.from_settings(settings)
+    tri = pdf_pages.triage(path, count, cfg)
+    redo = [
+        t.page_no for t in tri
+        if pdf_pages.needs_ocr(t.kind) and t.page_no in stored
+        and stored[t.page_no].get("kind") == "text" and stored[t.page_no].get("extractor") == "text_layer"
+    ]
+    if not redo:
+        return []
+    db.conn.executemany("DELETE FROM pages WHERE file_id=? AND page_no=?", [(file_id, n) for n in redo])
+    db.conn.commit()
+    pdf_pages.extract_pages(
+        path, count, cfg=cfg, triaged=tri, done=set(stored) - set(redo),
+        on_window=lambda w: db.upsert_pages(file_id, case_id, sha, w), log=log,
+    )
+    return redo
+
+
 def prior_chunks(db: Database, file_id: int) -> list[dict[str, Any]]:
     return [
         dict(r) for r in db.conn.execute(
