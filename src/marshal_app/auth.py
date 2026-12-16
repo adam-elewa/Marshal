@@ -2,9 +2,13 @@
 
 Every request must carry the token, either in a header (``Authorization: Bearer
 <token>``, or ``X-API-Key`` / ``api-key`` for clients with a plain API-key field) or as
-the ``marshal_token`` cookie (the browser, set once
-from the sign-in page or a ``?token=`` link). The cookie is ``SameSite=Strict``,
-so other websites cannot make the browser send it (no cross-site writes).
+the ``marshal_token`` cookie (the browser, set once from the sign-in page). The
+token is never accepted in the URL, where it would land in browser history and proxy
+logs. The cookie is ``SameSite=Strict``, so other websites cannot make the browser
+send it (no cross-site writes).
+
+Behind Cloudflare Access, its signed pass is accepted instead of the token everywhere
+except the MCP endpoint (``/mcp``), which always needs the token.
 
 The token comes from ``MARSHAL_AUTH_TOKEN`` or, if unset, is generated once
 and kept in ``<data_dir>/auth_token`` (mode 600). ``MARSHAL_AUTH_DISABLED=true``
@@ -18,7 +22,7 @@ import os
 import secrets
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode
+from urllib.parse import parse_qsl
 
 from .config import Settings
 
@@ -192,6 +196,12 @@ class CloudflareAccessVerifier:
         return claims
 
 
+def is_mcp_path(path: str) -> bool:
+    """The MCP endpoint: token only, never a Cloudflare Access pass."""
+    p = path.rstrip("/")
+    return p == "/mcp" or p.startswith("/mcp/")
+
+
 def _cf_assertion(headers: list[tuple[bytes, bytes]]) -> str | None:
     for k, v in headers:
         if k.lower() == CF_ACCESS_HEADER:
@@ -200,8 +210,8 @@ def _cf_assertion(headers: list[tuple[bytes, bytes]]) -> str | None:
 
 
 class TokenAuthMiddleware:
-    """ASGI middleware: every HTTP request needs the token (header or cookie), or a
-    valid Cloudflare Access pass when ``cf_access`` is configured."""
+    """ASGI middleware: every HTTP request needs the token (header or cookie), or,
+    outside ``/mcp``, a valid Cloudflare Access pass when ``cf_access`` is configured."""
 
     def __init__(self, app: Any, token: str, cf_access: CloudflareAccessVerifier | None = None):
         self.app = app
@@ -227,7 +237,7 @@ class TokenAuthMiddleware:
             return
 
         # Signed in through Cloudflare Access (browser behind the tunnel): no second login.
-        if self.cf_access is not None:
+        if self.cf_access is not None and not is_mcp_path(path):
             assertion = _cf_assertion(headers)
             if assertion:
                 import anyio
@@ -235,14 +245,6 @@ class TokenAuthMiddleware:
                 if await anyio.to_thread.run_sync(self.cf_access.verify, assertion):
                     await self.app(scope, receive, send)
                     return
-
-        # ?token=… sign-in link: set the cookie, then redirect without the token in the URL.
-        qs = parse_qsl((scope.get("query_string") or b"").decode("latin-1"), keep_blank_values=True)
-        given = next((v for k, v in qs if k == "token"), None)
-        if scope.get("method") == "GET" and _ok(given, self.token):
-            rest = urlencode([(k, v) for k, v in qs if k != "token"])
-            await self._redirect(send, path + (f"?{rest}" if rest else ""), secure=secure)
-            return
 
         if _wants_html(scope):
             raw_qs = (scope.get("query_string") or b"").decode("latin-1")

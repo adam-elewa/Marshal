@@ -64,11 +64,10 @@ def test_login_rejects_wrong_token_and_open_redirects():
     assert r.headers["location"] == "/"
 
 
-def test_token_link_sets_cookie_and_strips_token():
+def test_token_in_url_is_not_accepted():
     r = _client().get(f"/api/thing?token={TOKEN}&case_id=3")
-    assert r.status_code == 303
-    assert r.headers["location"] == "/api/thing?case_id=3"
-    assert TOKEN in r.headers["set-cookie"]
+    assert r.status_code == 401
+    assert "set-cookie" not in r.headers
 
 
 def test_token_generated_once_with_private_mode(tmp_path):

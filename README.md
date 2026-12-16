@@ -77,7 +77,7 @@ Discovery is privileged, sensitive material. Read this section before you run Ma
 
 ### Access to the server
 
-- **Every request needs an access token:** the web UI, the REST API, file downloads, and MCP. On first start, `marshal serve` generates a random token and saves it to `~/.local/share/marshal/auth_token` (readable only by you). `marshal token` prints it, a one-click browser sign-in link, and the header for MCP clients. `marshal token --rotate` replaces it.
+- **Every request needs an access token:** the web UI, the REST API, file downloads, and MCP. On first start, `marshal serve` generates a random token and saves it to `~/.local/share/marshal/auth_token` (readable only by you). `marshal token` prints it, the browser sign-in page, and the header for MCP clients. The token is never accepted in a URL. `marshal token --rotate` replaces it.
 - **The server listens on `127.0.0.1` only by default**, so other machines can't reach it at all. To use it from another computer, set `MARSHAL_HOST=0.0.0.0` (or pass `--host`). Every request still needs the token.
 - **Behind Cloudflare Access, browsers can skip Marshal's login.** Marshal can verify the signed pass Cloudflare Access adds after its own login (see [Claude custom connector](#claude-custom-connector-works-everywhere), step 4). Requests without a valid pass, like Claude's connector, still need the token.
 - **Browsers sign in once with the token.** Signing in sets an `HttpOnly`, `SameSite=Strict` cookie. Browsers don't send that cookie on requests started by other websites, so a malicious page can't read or change your cases through your signed-in browser.
@@ -169,11 +169,11 @@ uv run marshal ingest "/path/to/case" --slug my-case --name "My Case" --workers 
 # 5. Start the server (http://127.0.0.1:7340, loopback only)
 uv run marshal serve
 
-# 6. In another terminal: the access token and a browser sign-in link
+# 6. In another terminal: the access token and the sign-in page
 uv run marshal token
 ```
 
-Open the sign-in link from `marshal token` in your browser to review the case. Then [connect your AI app](#connect-your-ai-app).
+Open the sign-in page from `marshal token` in your browser and paste the token to review the case. Then [connect your AI app](#connect-your-ai-app).
 
 Other commands:
 
@@ -210,7 +210,7 @@ A custom connector is saved on your Claude account, so it works in claude.ai, Cl
    - **`mcp.yourdomain.com/mcp` and `mcp.yourdomain.com/.well-known`:** a **Bypass** policy that includes only Anthropic's [published outbound IP ranges](https://platform.claude.com/docs/en/api/ip-addresses), currently `160.79.104.0/21` and `153.61.208.0/20`. Cloudflare applies the more specific path, so Claude reaches `/mcp` and everyone else gets the email login.
 3. **Add the connector in Claude:** [claude.ai/customize/connectors](https://claude.ai/customize/connectors) → **Add → Add custom connector**. URL `https://mcp.yourdomain.com/mcp`. Under **Advanced → Request headers**, add `authorization` with the value `Bearer <token from marshal token>`, including the word `Bearer` and the space. Click **Add**, then **Connect**.
 
-4. **Skip Marshal's own login in the browser (recommended).** Cloudflare's email login already decides who reaches the web UI, so tell Marshal to trust it: set `MARSHAL_CF_ACCESS_TEAM_DOMAIN` (your Zero Trust team domain, like `yourteam.cloudflareaccess.com`), `MARSHAL_CF_ACCESS_AUD` (the whole-hostname application's **Application Audience (AUD) tag**, on its Overview page) and `MARSHAL_CF_ACCESS_EMAILS` (your email). Marshal then checks the signed pass Cloudflare attaches to each request and lets you straight in. A forged pass fails the signature check.
+4. **Skip Marshal's own login in the browser (recommended).** Cloudflare's email login already decides who reaches the web UI, so tell Marshal to trust it: set `MARSHAL_CF_ACCESS_TEAM_DOMAIN` (your Zero Trust team domain, like `yourteam.cloudflareaccess.com`), `MARSHAL_CF_ACCESS_AUD` (the whole-hostname application's **Application Audience (AUD) tag**, on its Overview page) and `MARSHAL_CF_ACCESS_EMAILS` (your email). Marshal then checks the signed pass Cloudflare attaches to each request and lets you straight in. A forged pass fails the signature check. The pass is never accepted on `/mcp`, which always needs the token.
 
 Claude's connector still sends Marshal's token, and needs it. Cloudflare lets in Anthropic's IP ranges, but every Claude user's connectors come from those same addresses, so the token is what tells your Claude apart from anyone else's.
 
@@ -389,7 +389,7 @@ All use the prefix `MARSHAL_`. Names from the project's earlier name, `MARSHALOS
 | `HOST` / `PORT` | `127.0.0.1` / `7340` | Address to listen on (`0.0.0.0` lets other machines connect; the token is still required) |
 | `AUTH_TOKEN` | generated into `$DATA_DIR/auth_token` | Access token for the UI, API, files, and MCP |
 | `AUTH_DISABLED` | `false` | `true` turns the token check off (not recommended) |
-| `CF_ACCESS_TEAM_DOMAIN` / `CF_ACCESS_AUD` | none | Accept Cloudflare Access's signed pass instead of the token, so browsers sign in once (see [Claude custom connector](#claude-custom-connector-works-everywhere)) |
+| `CF_ACCESS_TEAM_DOMAIN` / `CF_ACCESS_AUD` | none | Accept Cloudflare Access's signed pass instead of the token (not on `/mcp`), so browsers sign in once (see [Claude custom connector](#claude-custom-connector-works-everywhere)) |
 | `CF_ACCESS_EMAILS` | none | Optional comma-separated allowlist for that pass |
 | `PUBLIC_BASE` | `http://127.0.0.1:7340` | Base URL used in the file links Marshal hands out |
 | `ALLOWED_HOSTS` | none | Extra hostnames the MCP endpoint accepts, comma-separated (for example a tunnel hostname). `PUBLIC_BASE`'s host and localhost are always accepted |

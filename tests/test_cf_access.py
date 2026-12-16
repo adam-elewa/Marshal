@@ -36,6 +36,10 @@ def _client(emails=None, with_cf=True):
     def thing():
         return {"ok": True}
 
+    @app.post("/mcp")
+    def mcp():
+        return {"mcp": True}
+
     cf = CloudflareAccessVerifier(TEAM, AUD, allowed_emails=emails, jwks_client=_FakeJwks()) if with_cf else None
     return TestClient(TokenAuthMiddleware(app, TOKEN, cf_access=cf), follow_redirects=False)
 
@@ -65,6 +69,13 @@ def test_email_allowlist():
 
 def test_header_ignored_when_cloudflare_not_configured():
     assert _get(_client(with_cf=False), _pass()).status_code == 401
+
+
+def test_mcp_needs_the_token_even_with_a_valid_pass():
+    c = _client()
+    for path in ("/mcp", "/mcp/"):
+        assert c.post(path, headers={"Cf-Access-Jwt-Assertion": _pass()}).status_code == 401, path
+    assert c.post("/mcp", headers={"Authorization": f"Bearer {TOKEN}"}).json() == {"mcp": True}
 
 
 def test_token_still_works_alongside():

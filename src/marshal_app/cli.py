@@ -458,7 +458,7 @@ def serve_cmd(
 def token_cmd(
     rotate: bool = typer.Option(False, "--rotate", help="Make a new token (signs out every browser and MCP client)"),
 ) -> None:
-    """Show the access token, a browser sign-in link and the MCP client header."""
+    """Show the access token, the browser sign-in page and the MCP client header."""
     from .auth import ensure_auth_token, token_path
 
     settings = get_settings()
@@ -472,7 +472,7 @@ def token_cmd(
     tok = ensure_auth_token(settings)
     base = settings.public_base.rstrip("/")
     console.print(f"Token:        {tok}")
-    console.print(f"Browser link: {base}/?token={tok}")
+    console.print(f"Sign in:      {base}/login (paste the token)")
     console.print(f"MCP header:   Authorization: Bearer {tok}")
     if rotate:
         console.print("[yellow]Restart `marshal serve` to use the new token.[/yellow]")
