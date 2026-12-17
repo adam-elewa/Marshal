@@ -870,15 +870,29 @@ def create_app(
             raise HTTPException(404, "file not found")
         return c, target
 
+    def _known_sha256(c: Any, target: Path) -> str | None:
+        """The ingest-time SHA-256, if the file on disk still matches that record."""
+        rel = target.relative_to(Path(c.files_root).resolve()).as_posix()
+        row = db.get_file(c.id, rel)
+        if not row or not row["sha256"]:
+            return None
+        st = target.stat()
+        if row["size"] != st.st_size or row["mtime"] is None or abs(row["mtime"] - st.st_mtime) > 1e-3:
+            return None
+        return str(row["sha256"])
+
     @app.get("/files/{slug}/{rel_path:path}")
     def serve_file(slug: str, rel_path: str, dl: int = 0) -> FileResponse:
-        _c, target = _safe_file(slug, rel_path)
+        c, target = _safe_file(slug, rel_path)
         mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        # Lets a download client verify what it saved (Claude Desktop pull extension).
+        sha = _known_sha256(c, target)
         return FileResponse(
             path=str(target),
             media_type=mime,
             filename=target.name,
             content_disposition_type="attachment" if dl == 1 else "inline",
+            headers={"X-Marshal-SHA256": sha} if sha else None,
         )
 
     @app.get("/view/{slug}/{rel_path:path}")
@@ -1447,7 +1461,12 @@ def build_mcp_server(settings: Settings, db: Database, embedder: Embedder):
             "name": target.name,
             "bates": row["bates"] if row else None,
             "size": target.stat().st_size,
+            "sha256": row["sha256"] if row else None,
             **file_urls(settings, c, path),
+            "save_locally": (
+                "To save this file on the user's computer without a browser download, pass raw_url "
+                "to the Marshal Pull desktop extension's save_files tool, if it is installed."
+            ),
         }
 
     @mcp.tool()

@@ -1,0 +1,68 @@
+{
+  "manifest_version": "0.3",
+  "name": "marshal-pull",
+  "display_name": "Marshal Pull",
+  "version": "0.1.0",
+  "description": "Save Marshal discovery files straight to a folder on this computer, without a browser download dialog.",
+  "long_description": "Adds a save_files tool to Claude Desktop. Give it the file links Marshal's get_file_link returns and it downloads them into your chosen folder, organised by case and original path. It sends your Marshal token (and, behind Cloudflare Access, a service token) only to your Marshal server, never overwrites files, and checks each download against Marshal's SHA-256.",
+  "author": { "name": "Marshal" },
+  "license": "MIT",
+  "server": {
+    "type": "node",
+    "entry_point": "server/index.js",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/server/index.js"],
+      "env": {
+        "MARSHAL_URL": "${user_config.server_url}",
+        "MARSHAL_TOKEN": "${user_config.marshal_token}",
+        "CF_ACCESS_CLIENT_ID": "${user_config.cf_client_id}",
+        "CF_ACCESS_CLIENT_SECRET": "${user_config.cf_client_secret}",
+        "MARSHAL_DOWNLOAD_DIR": "${user_config.download_dir}"
+      }
+    }
+  },
+  "tools": [
+    { "name": "save_files", "description": "Save Marshal discovery files (links from get_file_link) to a local folder." }
+  ],
+  "user_config": {
+    "server_url": {
+      "type": "string",
+      "title": "Marshal server URL",
+      "description": "The address of your Marshal server, e.g. https://mcp.yourdomain.com",
+      "required": true
+    },
+    "marshal_token": {
+      "type": "string",
+      "title": "Marshal access token",
+      "description": "From `marshal token` on the Marshal host.",
+      "sensitive": true,
+      "required": true
+    },
+    "cf_client_id": {
+      "type": "string",
+      "title": "Cloudflare Access service token: Client ID",
+      "description": "Only if Marshal is behind Cloudflare Access. Leave empty otherwise.",
+      "sensitive": true,
+      "required": false
+    },
+    "cf_client_secret": {
+      "type": "string",
+      "title": "Cloudflare Access service token: Client Secret",
+      "description": "Only if Marshal is behind Cloudflare Access. Leave empty otherwise.",
+      "sensitive": true,
+      "required": false
+    },
+    "download_dir": {
+      "type": "directory",
+      "title": "Download folder",
+      "description": "Where saved files go (one subfolder per case).",
+      "default": "${HOME}/Downloads/Marshal",
+      "required": true
+    }
+  },
+  "compatibility": {
+    "platforms": ["win32", "darwin", "linux"],
+    "runtimes": { "node": ">=18.0.0" }
+  }
+}

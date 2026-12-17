@@ -246,6 +246,15 @@ claude mcp add --transport http marshal http://127.0.0.1:7340/mcp \
   --header "Authorization: Bearer <token from marshal token>"
 ```
 
+### Save files to your computer (Claude Desktop)
+
+Claude Desktop chat can't write files locally, and Marshal's download links open a browser
+Save As dialog. The **Marshal Pull** extension in [`clients/claude-desktop-pull`](clients/claude-desktop-pull)
+adds a local `save_files` tool: Claude passes it links from `get_file_link` and the files land in
+a folder you choose, checked against Marshal's SHA-256. It sends your token only to your Marshal
+server; behind Cloudflare Access it also needs a service token. Build it with
+`clients/claude-desktop-pull/build.sh` and double-click the `.mcpb` on the Claude Desktop computer.
+
 ### First message
 
 Once connected, a good first message:
